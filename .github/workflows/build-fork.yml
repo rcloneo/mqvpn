@@ -1,0 +1,141 @@
+name: Build fork16 Linux binaries (amd64 + arm64)
+
+# Put at fork rcloneo/mqvpn: .github/workflows/build-fork.yml
+# Applies the 16-path patch at build time and pushes tarballs to branch "artifacts".
+on:
+  push:
+    branches: [main, fork-16paths]
+    paths:
+      - '.github/workflows/build-fork.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: https://github.com/mqvpn/mqvpn.git
+  UPSTREAM_SHA: f0814b643b4e6058c194c0aba11506e3eb64663c
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, container: "ubuntu:22.04" }
+          - { arch: arm64, runner: ubuntu-24.04-arm, container: "" }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare container
+        if: matrix.container != ''
+        run: |
+          apt-get update
+          apt-get -y install --no-install-recommends ca-certificates git sudo
+
+      - name: Clone upstream mqvpn with submodules
+        run: |
+          set -e
+          git init mqvpn
+          cd mqvpn
+          git remote add origin "$UPSTREAM_REPO"
+          git fetch --depth 1 origin "$UPSTREAM_SHA"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1
+          git log --oneline -1
+
+      - name: Apply 16-path patch
+        working-directory: mqvpn
+        run: |
+          set -e
+          sed -i -E 's|^#define MQVPN_MAX_PATHS[[:space:]]+8$|#define MQVPN_MAX_PATHS            16|' include/libmqvpn.h
+          sed -i -E 's|^#define MQVPN_CONFIG_MAX_PATHS 8$|#define MQVPN_CONFIG_MAX_PATHS 16|' src/config.h
+          sed -i -E 's|^#define MQVPN_MAX_PATH_IFACES 8$|#define MQVPN_MAX_PATH_IFACES 16|' src/vpn_client.h
+          sed -i -E 's|_Static_assert\(MQVPN_MAX_PATHS == 8,|_Static_assert(MQVPN_MAX_PATHS == 16,|' tests/test_xquic_abi_pin.c
+          grep -qE '^#define MQVPN_MAX_PATHS[[:space:]]+16$' include/libmqvpn.h
+          grep -q '^#define MQVPN_CONFIG_MAX_PATHS 16$' src/config.h
+          grep -q '^#define MQVPN_MAX_PATH_IFACES 16$' src/vpn_client.h
+          grep -q '_Static_assert(MQVPN_MAX_PATHS == 16,' tests/test_xquic_abi_pin.c
+          git diff --stat
+
+      - name: Install build dependencies
+        working-directory: mqvpn
+        run: |
+          sudo apt-get update
+          sudo apt-get -y satisfy "$(sed -n 's/^Build-Depends: *//p' packaging/build-deps.control)" python3
+
+      - name: Build BoringSSL
+        working-directory: mqvpn/third_party/xquic/third_party/boringssl
+        run: |
+          mkdir -p build && cd build
+          cmake -DBUILD_SHARED_LIBS=0 -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_C_FLAGS="-fPIC" -DCMAKE_CXX_FLAGS="-fPIC" ..
+          make -j$(nproc) ssl crypto
+
+      - name: Build xquic
+        working-directory: mqvpn/third_party/xquic
+        run: |
+          mkdir -p build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Release \
+                $(cat "$GITHUB_WORKSPACE/mqvpn/scripts/xquic-cmake-flags") ..
+          make -j$(nproc)
+
+      - name: Build mqvpn
+        working-directory: mqvpn
+        run: |
+          mkdir -p build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX=/usr \
+                -DMQVPN_ENABLE_HYBRID_TCP_LANE=ON \
+                -DXQUIC_BUILD_DIR=../third_party/xquic/build ..
+          make -j$(nproc)
+          ./mqvpn --version || true
+
+      - name: Package Linux binaries
+        run: |
+          set -e
+          mkdir -p out
+          STAGE="out/mqvpn-16paths-linux-${{ matrix.arch }}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/lib"
+          cp mqvpn/build/mqvpn "$STAGE/bin/"
+          cp mqvpn/build/mqvpnctl "$STAGE/bin/" 2>/dev/null || true
+          cp -a mqvpn/build/libmqvpn.so* "$STAGE/lib/" 2>/dev/null || true
+          cp -a mqvpn/third_party/xquic/build/libxquic.so* "$STAGE/lib/"
+          tar czf "out/mqvpn-16paths-linux-${{ matrix.arch }}.tar.gz" -C "$STAGE" .
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mqvpn-16paths-linux-${{ matrix.arch }}
+          path: out/mqvpn-16paths-linux-${{ matrix.arch }}.tar.gz
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Push binaries to artifacts branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cd dist
+          ls -la
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          git init -q
+          git config user.email "actions@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git checkout -q -b artifacts
+          git add .
+          git commit -q -m "mqvpn 16-path fork build (${GITHUB_SHA::7})"
+          git push -f "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" artifacts
